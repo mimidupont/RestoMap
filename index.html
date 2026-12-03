@@ -129,8 +129,8 @@ textarea{width:100%;font-size:16px;min-height:50px;resize:vertical}
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
 /* ===== CONFIG: paste your Supabase values (Project Settings → API). Leave as-is to run in local-only mode. ===== */
-const SUPABASE_URL='https://lqtxxaxnjvvnducyxyei.supabase.co';
-const SUPABASE_ANON_KEY='sb_publishable_DqvzZ-3KHFcpZ_-Y1QLyuA_xDU6BnXE';
+const SUPABASE_URL='https://YOUR-PROJECT.supabase.co';
+const SUPABASE_ANON_KEY='YOUR-ANON-PUBLIC-KEY';
 /* ======================================================================================================= */
 
 const CLOUD=!SUPABASE_URL.includes('YOUR-PROJECT')&&!SUPABASE_ANON_KEY.includes('YOUR-ANON');
@@ -164,11 +164,14 @@ let filter='all',sel=null,byRating=false,activeLbl=null,query='',refocus=null,po
 
 /* ---------- Persistence: localStorage cache + optional Supabase ---------- */
 let sb=null,chan=null,started=false,flushing=false,retry=null,ver=0;
+const DIRTY_KEY='prague-table-book-dirty-v1',UP_KEY='prague-table-book-uploaded-v1';
 const dirty=new Map();
+try{JSON.parse(localStorage.getItem(DIRTY_KEY)||'[]').forEach(([id,op])=>dirty.set(String(id),{op:op==='del'?'del':'up',v:++ver}))}catch(e){}
+const saveDirty=()=>{try{localStorage.setItem(DIRTY_KEY,JSON.stringify([...dirty].map(([id,d])=>[id,d.op])))}catch(e){}};
 const cache=()=>{try{localStorage.setItem(CACHE_KEY,JSON.stringify(data))}catch(e){}};
 const setStatus=s=>{$('status').textContent=CLOUD?s:'Local only – not synced'};
-function persist(r){cache();if(CLOUD){dirty.set(r.id,{op:'up',v:++ver});flush()}}
-function removeRow(id){data=data.filter(x=>x.id!==id);cache();if(CLOUD){dirty.set(id,{op:'del',v:++ver});flush()}}
+function persist(r){cache();if(CLOUD){dirty.set(r.id,{op:'up',v:++ver});saveDirty();flush()}}
+function removeRow(id){data=data.filter(x=>x.id!==id);cache();if(CLOUD){dirty.set(id,{op:'del',v:++ver});saveDirty();flush()}}
 async function flush(){
   if(!sb||flushing)return;flushing=true;
   try{
@@ -179,26 +182,53 @@ async function flush(){
       if(d.op==='del')res=await sb.from('restaurants').delete().eq('id',id);
       else{const r=data.find(x=>x.id===id);res=r?await sb.from('restaurants').upsert(r):{}}
       if(res.error)throw res.error;
-      if(dirty.get(id)===d)dirty.delete(id);
+      if(dirty.get(id)===d){dirty.delete(id);saveDirty()}
     }
-    setStatus('Synced');
-  }catch(e){setStatus('Offline – will retry');clearTimeout(retry);retry=setTimeout(flush,15000)}
+    setStatus('Synced');if($('msg').textContent.startsWith('⚠'))$('msg').textContent='';
+  }catch(e){
+    console.error('Supabase save failed:',e);
+    const code=e&&e.code,m=(e&&e.message)||String(e);
+    let hint;
+    if(code==='42501'||/row-level security/i.test(m))hint='Not allowed by the database. Run supabase-schema.sql and make sure you are signed in.';
+    else if(code==='42P01'||code==='PGRST205'||/schema cache|does not exist/i.test(m))hint='The restaurants table does not exist. Run supabase-schema.sql in Supabase.';
+    else if(/JWT|apikey|Invalid API key/i.test(m))hint='Supabase rejected the key. Check SUPABASE_URL and SUPABASE_ANON_KEY.';
+    else if(/Failed to fetch|NetworkError|Load failed/i.test(m))hint='No connection to Supabase. Will retry.';
+    else hint=m;
+    setStatus('Not saved: '+hint);$('msg').textContent='⚠ Not saved to the database: '+hint;
+    clearTimeout(retry);retry=setTimeout(flush,15000);
+  }
   finally{flushing=false}
 }
-addEventListener('online',flush);
+addEventListener('online',()=>{if(sb&&started){flush();loadCloud(false)}});
+// Phones suspend the live connection in the background, so re-read the list when the app comes back to the front.
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&sb&&started){flush();loadCloud(false)}});
 
-async function loadCloud(){
-  setStatus('Loading…');
+let loadRetry=null;
+/* Merge the server list into memory. Rows with unsynced local edits win; existing objects are updated in place so open editors stay valid. */
+function applyRemote(remote){
+  const byId=new Map(data.map(r=>[r.id,r])),out=[];
+  remote.forEach(r=>{if(dirty.has(r.id))return;const e=byId.get(r.id);if(e){Object.assign(e,r);out.push(e)}else out.push(r)});
+  data.forEach(r=>{const d=dirty.get(r.id);if(d&&d.op==='up')out.push(r)});
+  data=out;sortData();
+}
+async function loadCloud(first=true){
+  if(!sb)return;
+  if(first)setStatus('Loading…');
   const {data:rows,error}=await sb.from('restaurants').select('*');
-  if(error){setStatus('Offline – showing saved copy');return}
-  const remote=rows.map(clean);
-  // keep unsynced local edits, otherwise trust the server
-  data=remote.filter(r=>!dirty.has(r.id)).concat(data.filter(r=>dirty.has(r.id)&&dirty.get(r.id).op==='up'));
-  sortData();cache();render();setStatus('Synced');
-  if(!remote.length){
-    const old=readLS(LEGACY_KEY);
+  if(error){
+    console.error('Supabase load failed:',error);setStatus('Offline – showing saved copy');
+    if(first){$('msg').textContent='⚠ Could not load from the database: '+(error.message||'unknown error');clearTimeout(loadRetry);loadRetry=setTimeout(()=>loadCloud(true),15000)}
+    return;
+  }
+  const remote=rows.map(clean),localBefore=data.slice();
+  applyRemote(remote);cache();remoteRender();setStatus('Synced');
+  if($('msg').textContent.startsWith('⚠'))$('msg').textContent='';
+  let uploaded=false;try{uploaded=!!localStorage.getItem(UP_KEY)}catch(e){}
+  if(first&&!remote.length&&!uploaded){
+    const seen=new Set(),old=[...localBefore,...readLS(LEGACY_KEY)].filter(r=>!seen.has(r.id)&&seen.add(r.id));
+    try{localStorage.setItem(UP_KEY,'1')}catch(e){}
     if(old.length&&confirm(`Upload the ${old.length} restaurants saved in this browser to your shared list?`)){
-      old.forEach(r=>{data.push(r);dirty.set(r.id,{op:'up',v:++ver})});sortData();render();flush();
+      old.forEach(r=>{data.push(r);dirty.set(r.id,{op:'up',v:++ver})});saveDirty();sortData();cache();render();flush();
     }
   }
   subscribe();flush();
@@ -219,20 +249,25 @@ function subscribe(){
     }
     const r=clean(p.new);if(dirty.has(r.id))return;
     const i=data.findIndex(x=>x.id===r.id);
-    if(i>=0){if(JSON.stringify(data[i])===JSON.stringify(r))return;data[i]=r}else data.push(r);
+    if(i>=0){if(JSON.stringify(data[i])===JSON.stringify(r))return;Object.assign(data[i],r)}else data.push(r);
     sortData();cache();remoteRender();
   }).subscribe(s=>{if(s==='SUBSCRIBED')setStatus('Synced')});
 }
 
 /* ---------- Auth ---------- */
-function showLogin(){$('login').hidden=false;started=false}
+function teardown(){if(chan&&sb)sb.removeChannel(chan);chan=null}
+function showLogin(){$('login').hidden=false;started=false;teardown()}
 async function start(){
-  if(started)return;started=true;$('login').hidden=true;await loadCloud();
+  if(started)return;started=true;$('login').hidden=true;
+  try{await loadCloud(true)}catch(e){console.error(e)}
 }
-if(CLOUD){
+if(CLOUD&&typeof supabase==='undefined'){
+  const m='Could not load the sync library. Check your connection and reload.';
+  setStatus(m);$('msg').textContent='⚠ '+m;
+}else if(CLOUD){
   sb=supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
   $('out').hidden=false;
-  sb.auth.getSession().then(({data:{session}})=>session?start():showLogin());
+  sb.auth.getSession().then(({data:{session}})=>session?start():showLogin()).catch(()=>showLogin());
   sb.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT')showLogin()});
   $('loginForm').onsubmit=async e=>{
     e.preventDefault();$('loginBtn').disabled=true;$('loginErr').textContent='';
@@ -242,8 +277,8 @@ if(CLOUD){
   };
   $('out').onclick=async()=>{
     if(dirty.size&&!confirm('Some changes are not synced yet and will be lost. Sign out anyway?'))return;
-    await sb.auth.signOut();if(chan){sb.removeChannel(chan);chan=null}
-    dirty.clear();data=[];cache();sel=null;render();
+    await sb.auth.signOut();teardown();
+    dirty.clear();saveDirty();data=[];cache();sel=null;render();
   };
 }else setStatus('');
 
@@ -349,7 +384,7 @@ function fmtAddr(p){
 }
 const SKIP=new Set(['highway','place','boundary','natural','landuse','waterway','railway']);
 async function find(){
-  const q=$('q').value.trim();if(!q)return;
+  const q=$('q').value.trim();if(!q||$('find').disabled)return;
   const cands=$('cands'),msg=$('msg');cands.textContent='';$('find').disabled=true;msg.textContent='Searching…';
   try{
     const url='https://photon.komoot.io/api/?limit=12&lang=en&lat=50.0875&lon=14.4208&bbox=14.22,49.94,14.71,50.18&q='+encodeURIComponent(q);
@@ -419,15 +454,18 @@ function renderList(){
     const m=el('div',{class:'more'},null,it);
     const ti=el('input',{type:'text',placeholder:'Add a tag (e.g. italian, brunch) and press Enter',list:'lbl-suggest',style:'width:100%;margin-bottom:8px',id:'ti-'+r.id,enterkeyhint:'done'},null,m);
     ti.onclick=e=>e.stopPropagation();
-    ti.onkeydown=e=>{
-      if(e.key!=='Enter'&&e.key!==',')return;e.preventDefault();
+    const addTag=keepFocus=>{
       const v=ti.value.trim().replace(/^#/,'').toLowerCase();if(!v)return;
-      if(!r.labels.includes(v))r.labels.push(v);
-      persist(r);refocus=r.id;render();
+      ti.value='';if(!r.labels.includes(v))r.labels.push(v);
+      persist(r);if(keepFocus)refocus=r.id;render();
     };
+    ti.onkeydown=e=>{if(e.key==='Enter'||e.key===','){e.preventDefault();addTag(true)}};
+    ti.onchange=()=>addTag(false);
     const ta=el('textarea',{placeholder:'Notes: what to order, who recommended it…'},null,m);
+    let nt=null;
     ta.value=r.note;ta.onclick=e=>e.stopPropagation();
-    ta.onchange=()=>{r.note=ta.value;persist(r)};
+    ta.oninput=()=>{r.note=ta.value;clearTimeout(nt);nt=setTimeout(()=>persist(r),700)};   // autosave while typing
+    ta.onchange=()=>{clearTimeout(nt);r.note=ta.value;persist(r)};
     const a=el('div',{class:'acts'},null,m);
     const q=encodeURIComponent((r.name+' '+(r.address||'Praha')).trim());
     el('a',{href:'https://www.google.com/maps/search/?api=1&query='+q,target:'_blank',rel:'noopener'},'Open in Google Maps',a).onclick=e=>e.stopPropagation();

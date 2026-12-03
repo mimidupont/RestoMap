@@ -87,7 +87,9 @@ Two layers work together:
 
 - **Local cache.** `localStorage` key `prague-table-book-cache-v2` holds the list after every change, so the app opens instantly and offline.
 - **Supabase.** When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are set, `persist(r)` marks the restaurant as *dirty* and `flush()` uploads dirty rows (`upsert`) and deletions one at a time. If the network fails, the status line shows "Offline – will retry" and the upload is retried every 15 seconds and when the browser goes back online. A version counter ensures an edit made while an upload is in flight is not lost.
-- **Realtime.** After sign-in the app loads all rows, then subscribes to `postgres_changes` on the table. Remote inserts, updates and deletes update `data` and re-render. Rows with unsynced local edits are ignored, identical echoes of your own writes are skipped, and if you are typing in a note or tag field the redraw waits until you leave the field.
+- **Durable offline queue.** Unsynced edits are also written to `localStorage` (`prague-table-book-dirty-v1`), so closing the app while offline does not lose them; they upload on the next start.
+- **Catch-up on return.** Phones pause live connections in the background, so the app re-reads the list whenever it returns to the foreground or the network comes back.
+- **Realtime.** After sign-in the app loads all rows, then subscribes to `postgres_changes` on the table. Remote inserts, updates and deletes update `data` and re-render. Rows with unsynced local edits are ignored, updates are applied to the existing in-memory object so an open note field stays valid, identical echoes of your own writes are skipped, and if you are typing in a note or tag field the redraw waits until you leave the field.
 - **Auth.** Email and password through Supabase Auth. If there is no session, a login screen covers the app. Sign out clears the local cache on that device.
 - **Local-only mode.** If the two config constants are still placeholders, the app skips Supabase entirely and shows "Local only – not synced".
 - **First run.** If the cloud table is empty but this browser holds restaurants from the older single-device version, the app offers to upload them.
@@ -163,6 +165,10 @@ If the repository is public, the URL and anon key are visible to everyone. That 
 - From another browser or device: use **Export backup** there, then **Import backup** in the signed-in app.
 
 ## Limits and notes
+
+- **Concurrent edits.** Saving writes the whole restaurant row, so if two people edit the same restaurant at the same moment, the last save wins.
+- **No password reset screen.** Users are created by hand in Supabase; reset a password there (Authentication → Users).
+- **Security headers.** `vercel.json` sets basic headers. A strict Content-Security-Policy and Subresource Integrity hashes on the CDN scripts would be a further hardening step; they are not included because the page uses inline script and I could not verify the hashes offline.
 
 - **Search quality.** Photon is a free community service built on OpenStreetMap data. A very new or small restaurant may be missing or have an incomplete address; in that case, search with the name plus street.
 - **Usage policies.** Free map tile servers and geocoders are meant for light use, which suits a personal list. Keep the attribution that Leaflet shows in the map corner.
