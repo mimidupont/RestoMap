@@ -7,6 +7,7 @@ There is no build step and no framework. The app is one static HTML file (`index
 ## Features
 
 - **Add by name.** Type a restaurant name; the app searches online and shows up to six matches with name and address. Pick one and it is added with exact map coordinates.
+- **Phone layout.** On a phone the map fills the screen and the list is a bottom sheet: swipe down to see more map, swipe up to see more of the list (collapsed, half or full), or tap the handle to cycle. Selecting a pin or adding a restaurant brings the sheet to half height so both the map and the card are visible.
 - **Interactive map.** Street map (Leaflet) with one coloured pin per restaurant. Click a pin to select the restaurant in the list; click a restaurant in the list to zoom the map to it.
 - **Four lists.** Visited, Want to visit, Recommended to me, For friends. A restaurant can belong to several lists at once. A fifth tab, All, shows everything.
 - **Rating.** 1–5 stars per restaurant (click the same star again to clear). Optional sort by rating.
