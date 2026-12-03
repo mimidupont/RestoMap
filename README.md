@@ -2,7 +2,7 @@
 
 A personal, single-file web app for keeping track of restaurants in Prague: places you have visited, want to visit, were recommended, or want to recommend to friends. It shows your restaurants on a real map, lets you rate and tag them, and finds a restaurant's full name and address from a short search.
 
-There is no build step, no framework and no backend. The whole app is one HTML file (`index.html`).
+There is no build step and no framework. The app is one static HTML file (`index.html`). Shared storage and login are provided by Supabase, and hosting by Vercel. Without Supabase settings it still runs, storing the list in the browser only.
 
 ## Features
 
@@ -13,7 +13,10 @@ There is no build step, no framework and no backend. The whole app is one HTML f
 - **Custom tags.** Free-text tags such as `italian`, `brunch`, `vegan`, with suggestions from tags you already used.
 - **Search and filter.** One search box covers name, address, notes and tags. Tag chips above the list filter with one click.
 - **Notes.** Free text per restaurant.
-- **Backup.** Export and import the whole list as a JSON file.
+- **Shared between two phones.** Sign in with email and password; changes appear on the other device within seconds (Supabase realtime).
+- **Works offline.** The last synced list is cached on the device and the app shell is cached by a service worker; edits made offline are uploaded when the connection returns.
+- **Install as an app.** Web app manifest and icons, so "Add to Home Screen" gives a full-screen app.
+- **Backup.** Export the list as JSON; import merges (adds or updates by id).
 - **Light and dark mode.** Follows the device setting.
 
 ## Tech stack
@@ -24,18 +27,23 @@ There is no build step, no framework and no backend. The whole app is one HTML f
 | Map | [Leaflet](https://leafletjs.com/) 1.9.4, loaded from cdnjs |
 | Map tiles | Esri World Street Map (default) and OpenStreetMap France (switchable, top-right of the map) |
 | Search / geocoding | [Photon](https://photon.komoot.io/) (free search over OpenStreetMap data) |
-| Storage | Browser `localStorage` (current version) |
+| Database + login + realtime | [Supabase](https://supabase.com/) via `supabase-js` 2.45.4 (jsDelivr CDN) |
+| Local cache | Browser `localStorage` |
+| Hosting | Vercel (static site) |
 
-No API keys are needed.
+The only key is the Supabase **anon (public) key**, which is designed to be in the page; security comes from row-level security and login (see below).
 
 ## Project structure
 
 ```
-index.html   the entire app: styles, markup and script
-README.md    this file
+index.html            the entire app: styles, markup and script
+manifest.webmanifest  web app manifest (name, colours, icons)
+sw.js                 service worker: network-first with offline fallback
+icon.svg, icon-*.png  app icons
+vercel.json           security headers and no-cache for sw.js
+supabase-schema.sql   table, row-level security and realtime setup
+README.md             this file
 ```
-
-If you keep the file under another name (for example `prague-table-book.html`), rename it to `index.html` before deploying so the host serves it at the site root.
 
 ## How the code works
 
@@ -57,7 +65,8 @@ Each restaurant is an object in the `data` array:
   friend: false,
   rating: 4,               // 0 or missing = unrated, otherwise 1–5
   labels: ["czech", "beer"], // custom tags, stored lowercase
-  note: "Try the schnitzel"
+  note: "Try the schnitzel",
+  created_at: "2026-12-03T09:00:00.000Z"  // used for newest-first order
 }
 ```
 
@@ -67,9 +76,20 @@ The four list flags are defined once in the `TAGS` array (key, label, colour) an
 
 Besides `data`, a few variables hold UI state: `filter` (active list tab), `sel` (selected restaurant id), `query` (search text), `activeLbl` (active tag filter) and `byRating` (sort mode).
 
-### Persistence
+### Data cleaning
 
-`localStorage` key `prague-table-book-leaflet-v1` holds `JSON.stringify(data)`. The list is loaded once at start-up and `save()` writes it back after every change. All storage calls are wrapped in `try/catch`, so the app still runs if storage is unavailable.
+Every restaurant coming from anywhere (search result, Supabase, a backup file, the cache) goes through `clean()`, which forces the same fields and types (booleans, rating 0–5, lowercase unique tags, valid ISO date, numeric or null coordinates). This keeps the rest of the code simple and makes imports safe.
+
+### Persistence and sync
+
+Two layers work together:
+
+- **Local cache.** `localStorage` key `prague-table-book-cache-v2` holds the list after every change, so the app opens instantly and offline.
+- **Supabase.** When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are set, `persist(r)` marks the restaurant as *dirty* and `flush()` uploads dirty rows (`upsert`) and deletions one at a time. If the network fails, the status line shows "Offline – will retry" and the upload is retried every 15 seconds and when the browser goes back online. A version counter ensures an edit made while an upload is in flight is not lost.
+- **Realtime.** After sign-in the app loads all rows, then subscribes to `postgres_changes` on the table. Remote inserts, updates and deletes update `data` and re-render. Rows with unsynced local edits are ignored, identical echoes of your own writes are skipped, and if you are typing in a note or tag field the redraw waits until you leave the field.
+- **Auth.** Email and password through Supabase Auth. If there is no session, a login screen covers the app. Sign out clears the local cache on that device.
+- **Local-only mode.** If the two config constants are still placeholders, the app skips Supabase entirely and shows "Local only – not synced".
+- **First run.** If the cloud table is empty but this browser holds restaurants from the older single-device version, the app offers to upload them.
 
 ### Render pipeline
 
@@ -78,7 +98,7 @@ Besides `data`, a few variables hold UI state: `filter` (active list tab), `sel`
 1. `renderCloud()` – tag chips with counts, plus the suggestion list used by the tag input.
 2. `renderTabs()` – the list tabs with counts.
 3. `renderList()` – the restaurant cards.
-4. `renderMap()` – clears the Leaflet marker layer and adds one pin per visible restaurant.
+4. `renderMap()` – clears the Leaflet marker layer and adds one pin per visible restaurant, then opens the popup of the selected pin if it was just chosen.
 
 Both the list and the map read their rows from `rowsNow()`, so they always show the same set of restaurants. `rowsNow()`:
 
@@ -90,7 +110,7 @@ Both the list and the map read their rows from `rowsNow()`, so they always show 
 
 ### Adding a restaurant
 
-`find()` calls the Photon API with the typed text, restricted to a bounding box around Prague and biased toward the city centre. Results without a name are dropped, and up to six are shown. Choosing one calls `add()`, which builds the restaurant object (coordinates come from the result), puts it in the currently open list tab (or "Want to visit" when the tab is All), selects it and zooms the map to it. `fmtAddr()` turns Photon's address fields into one line such as `Street 12, 110 00 Praha`.
+`find()` calls the Photon API with the typed text, restricted to a bounding box around Prague and biased toward the city centre. Results without a name, streets, districts and other non-venue types, and duplicates are dropped, and up to six are shown. Adding a restaurant that is already in the list just selects the existing one. Choosing one calls `add()`, which builds the restaurant object (coordinates come from the result), puts it in the currently open list tab (or "Want to visit" when the tab is All), clears any search or tag filter so the new entry is visible, selects it and zooms the map to it. `fmtAddr()` turns Photon's address fields into one line such as `Street 12, 110 00 Praha`.
 
 ### Map
 
@@ -104,61 +124,52 @@ Leaflet draws the map. Pins are `L.divIcon` elements coloured by the first list 
 
 ### Backup
 
-Export downloads `data` as a JSON file. Import reads a JSON file, asks for confirmation and replaces the current list.
+Export downloads `data` as a JSON file. Import validates a JSON file, asks for confirmation and **merges** it: restaurants with a matching id are updated, others are added (and synced to Supabase).
 
 ## Run locally
 
-Open `index.html` in a browser. An internet connection is needed for the map tiles and the search. Data is stored in that browser only.
+Open `index.html` in a browser (local-only mode, data stays in that browser). An internet connection is needed for the map tiles and the search. To test Supabase locally, serve the folder over http, for example `python3 -m http.server 8000`, because the service worker and login need an http(s) address.
 
-## Deploy
+## Deploy: Supabase + Vercel
 
-### Vercel (hosting)
+### 1. Supabase (database and login)
 
-1. Create a GitHub repository and upload `index.html` and `README.md` to the root.
-2. In Vercel, choose **Add New → Project**, import the repository and deploy. Framework preset: **Other**. No build command and no output directory are needed, because it is a static site.
-3. Open the Vercel URL on each phone and use **Add to Home Screen** to get an app-like icon.
+1. Create a project at supabase.com.
+2. Open **SQL Editor → New query**, paste the contents of `supabase-schema.sql` and run it. This creates the `restaurants` table, restricts it to signed-in users (row-level security) and turns on realtime.
+3. Open **Authentication → Sign In / Providers** (or **Settings**) and **turn off "Allow new users to sign up"**. This is important: with sign-ups open, anyone who finds your site could create an account and read your list.
+4. Open **Authentication → Users → Add user → Create new user**, enter an email and password for yourself and one for your wife, and tick **Auto Confirm User**.
+5. Open **Project Settings → API** and copy the **Project URL** and the **anon public** key.
+6. In `index.html`, replace the two placeholders at the top of the script:
 
-### Supabase (shared database) – planned, not implemented yet
-
-The current code saves to `localStorage`, so each device has its own separate list. To share one list between two phones, the storage layer needs to be replaced with Supabase. The rest of the app can stay as it is, because everything reads from the `data` array.
-
-Suggested setup:
-
-1. Create a Supabase project.
-2. Create a table:
-
-   ```sql
-   create table restaurants (
-     id          text primary key,
-     name        text not null,
-     address     text,
-     lat         double precision,
-     lon         double precision,
-     visited     boolean default false,
-     want        boolean default false,
-     rec         boolean default false,
-     friend      boolean default false,
-     rating      int default 0,
-     labels      text[] default '{}',
-     note        text default '',
-     created_at  timestamptz default now()
-   );
+   ```js
+   const SUPABASE_URL='https://xxxxxxxx.supabase.co';
+   const SUPABASE_ANON_KEY='eyJ...';
    ```
 
-3. Turn on **Row Level Security** and add policies. Do not leave the table open: the Supabase anon key is visible in the page source, so access must be limited by login. Create two users (you and your wife) with Supabase Auth and allow only authenticated users to read and write.
-4. In the code, replace the load/`save()` logic with `supabase-js` (loaded from a CDN): fetch all rows at start-up, upsert a row when it changes, delete a row on delete, and optionally subscribe to realtime changes so a new restaurant appears on the other phone immediately.
-5. Put the project URL and anon key in the page (they are designed to be public; security comes from the RLS policies, never from hiding the key).
+   The anon key is meant to be public. Never put the `service_role` key in the page.
+
+### 2. GitHub and Vercel (hosting)
+
+1. Put all files from this folder in the root of a GitHub repository.
+2. In Vercel choose **Add New → Project**, import the repository, framework preset **Other**, leave build command and output directory empty, and deploy.
+3. Open the Vercel address on each phone, sign in, and use **Add to Home Screen**. Any later `git push` redeploys automatically.
+
+If the repository is public, the URL and anon key are visible to everyone. That is safe as long as sign-ups are disabled and the row-level security policies from `supabase-schema.sql` are in place, but you can use a private repository if you prefer.
+
+### Moving your existing list
+
+- From the older single-browser version: on first sign-in the app offers to upload restaurants found in that browser's storage.
+- From another browser or device: use **Export backup** there, then **Import backup** in the signed-in app.
 
 ## Limits and notes
 
 - **Search quality.** Photon is a free community service built on OpenStreetMap data. A very new or small restaurant may be missing or have an incomplete address; in that case, search with the name plus street.
 - **Usage policies.** Free map tile servers and geocoders are meant for light use, which suits a personal list. Keep the attribution that Leaflet shows in the map corner.
 - **Opened from a file.** Some tile servers (including the main OpenStreetMap server) block pages opened directly from disk. That is why the default tiles are Esri's. Once the app is hosted on Vercel, other tile providers will also work.
-- **Data lives in the browser** until the Supabase version is added. Use Export backup regularly.
+- **Backups.** Supabase keeps your data, but an occasional Export backup is a cheap safety net. Free Supabase projects pause after a week without activity, so open the app now and then.
+- **Shared list.** Both of you see and can edit everything; there is no per-user ownership.
 
 ## Possible next steps
 
-- Supabase sync and login for two users
-- Offline support (service worker) and a web app manifest, so it installs like an app
 - Opening hours, price level and a visit date per restaurant
 - "Open in Google Maps / Mapy.cz" navigation links
