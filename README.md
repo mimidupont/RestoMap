@@ -28,7 +28,7 @@ There is no build step and no framework. The app is one static HTML file (`index
 | Map | [Leaflet](https://leafletjs.com/) 1.9.4, loaded from cdnjs |
 | Map tiles | Esri World Street Map (default) and OpenStreetMap France (switchable, top-right of the map) |
 | Search / geocoding | [Photon](https://photon.komoot.io/) (free search over OpenStreetMap data) |
-| Database + login + realtime | [Supabase](https://supabase.com/) via `supabase-js` 2.45.4 (jsDelivr CDN) |
+| Database + login + realtime | [Supabase](https://supabase.com/) via `supabase-js` 2.120.1 (jsDelivr CDN) |
 | Local cache | Browser `localStorage` |
 | Hosting | Vercel (static site) |
 
@@ -42,7 +42,8 @@ manifest.webmanifest  web app manifest (name, colours, icons)
 sw.js                 service worker: network-first with offline fallback
 icon.svg, icon-*.png  app icons
 vercel.json           security headers and no-cache for sw.js
-supabase-schema.sql   table, row-level security and realtime setup
+supabase-schema.sql   table, row-level security, realtime and keep-alive setup (safe to re-run)
+.github/workflows/keep-alive.yml  daily ping so the free Supabase project is not paused
 README.md             this file
 ```
 
@@ -173,7 +174,8 @@ If the repository is public, the URL and anon key are visible to everyone. That 
 - **Search quality.** Photon is a free community service built on OpenStreetMap data. A very new or small restaurant may be missing or have an incomplete address; in that case, search with the name plus street.
 - **Usage policies.** Free map tile servers and geocoders are meant for light use, which suits a personal list. Keep the attribution that Leaflet shows in the map corner.
 - **Opened from a file.** Some tile servers (including the main OpenStreetMap server) block pages opened directly from disk. That is why the default tiles are Esri's. Once the app is hosted on Vercel, other tile providers will also work.
-- **Backups.** Supabase keeps your data, but an occasional Export backup is a cheap safety net. Free Supabase projects pause after a week without activity, so open the app now and then.
+- **Backups.** Supabase keeps your data, but an occasional Export backup is a cheap safety net. Free Supabase projects pause after a week without activity. The GitHub Action `keep-alive.yml` writes one row to the `keep_alive` table every day to prevent this; it needs the repository secrets `SUPABASE_URL` and `SUPABASE_ANON_KEY` and the `keep_alive` part of `supabase-schema.sql`. If the action shows a red cross in GitHub → Actions, re-run `supabase-schema.sql`.
+- **Keep the config when updating `index.html`.** The Supabase URL and key live at the top of the script in `index.html`. If you replace the file with a copy that still has the `YOUR-PROJECT` placeholders, the app silently drops to "Local only – not synced".
 - **Shared list.** Both of you see and can edit everything; there is no per-user ownership.
 
 ## Possible next steps
